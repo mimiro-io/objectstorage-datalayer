@@ -45,6 +45,7 @@ type S3Storage struct {
 	waitGroup         sync.WaitGroup
 	cancelFunc        context.CancelFunc
 	fullsyncTimout    *time.Timer
+	uploadErr         error // result of the fullsync upload, valid once waitGroup is done
 }
 type sequentialWriter struct {
 	w io.Writer
@@ -356,6 +357,8 @@ func (s3s *S3Storage) StoreEntitiesFullSync(state FullSyncState, entities []*uda
 		// amazons uploadmanager will read continuously from the pipe until closed.
 		s3s.reader, pipeWriter = io.Pipe()
 		s3s.writer = encoder.NewEntityEncoder(s3s.config, pipeWriter, s3s.logger)
+		s3s.uploadErr = nil
+		reader, writer := s3s.reader, s3s.writer
 		ctx, cancel := context.WithCancel(aws.BackgroundContext())
 		s3s.cancelFunc = cancel
 		s3s.waitGroup = sync.WaitGroup{}
@@ -365,8 +368,8 @@ func (s3s *S3Storage) StoreEntitiesFullSync(state FullSyncState, entities []*uda
 		}
 		s3s.fullsyncTimout = time.AfterFunc(fullsyncTimeoutDuration, func() {
 			s3s.logger.Warnf("fullsync id %v has not received new data in %v. abandoning.", s3s.fullsyncId, fullsyncTimeoutDuration)
-			s3s.cancelFunc()
-			s3s.writer.CloseWithError(errors.New("abandoned fullsync"))
+			cancel()
+			_ = writer.CloseWithError(errors.New("abandoned fullsync"))
 		})
 
 		properties := s3s.config.Properties
@@ -405,9 +408,12 @@ func (s3s *S3Storage) StoreEntitiesFullSync(state FullSyncState, entities []*uda
 					Key:    aws.String(key),
 				}
 			}
+			defer s3s.waitGroup.Done()
 			result, err := s3s.uploader.UploadWithContext(ctx, uploadInput)
-			s3s.waitGroup.Done()
 			if err != nil {
+				s3s.uploadErr = err
+				// nobody reads from the pipe anymore, let pending and later writes fail
+				_ = reader.CloseWithError(err)
 				s3s.logger.Error("Failed to upload ", err)
 				return
 			}
@@ -423,18 +429,20 @@ func (s3s *S3Storage) StoreEntitiesFullSync(state FullSyncState, entities []*uda
 		// we wrap the writer.Write with a one minute timeout, because it will block and hang indefinitely if the
 		// aws upload manager does not read in the other end for some reason.
 		if len(entities) > 0 {
+			writer, cancelUpload := s3s.writer, s3s.cancelFunc
 			writeCtx, writecancel := context.WithTimeout(context.Background(), 1*time.Minute)
 			go func() {
 				<-writeCtx.Done()
 				if writeCtx.Err() == context.DeadlineExceeded {
 					s3s.logger.Errorf("Upload timed out, could not write into uploader withing 1 minute.")
-					s3s.cancelFunc()
-					_ = s3s.writer.CloseWithError(writeCtx.Err())
+					cancelUpload()
+					_ = writer.CloseWithError(writeCtx.Err())
 				}
 			}()
-			written, err := s3s.writer.Write(entities)
+			written, err := writer.Write(entities)
 			writecancel()
 			if err != nil {
+				s3s.abortFullSync(err)
 				return err
 			}
 			s3s.logger.Debugf("piped %v entities into uploader. bytes written: %v", len(entities), written)
@@ -444,16 +452,30 @@ func (s3s *S3Storage) StoreEntitiesFullSync(state FullSyncState, entities []*uda
 		if state.End {
 			err := s3s.writer.Close()
 			if err != nil {
+				s3s.abortFullSync(err)
 				return err
 			}
 			s3s.logger.Debug("waiting for uploader")
 			s3s.waitGroup.Wait()
 			s3s.logger.Debug("wait done")
 			s3s.fullsyncTimout.Stop()
+			if s3s.uploadErr != nil {
+				return fmt.Errorf("fullsync upload failed: %w", s3s.uploadErr)
+			}
 		}
 		return nil
 	}
 	return errors.New("fullsync is not initialized")
+}
+
+// abortFullSync makes the running upload fail, so that no incomplete file is stored, and ends the fullsync.
+func (s3s *S3Storage) abortFullSync(cause error) {
+	s3s.logger.Errorf("aborting fullsync id %v: %v", s3s.fullsyncId, cause)
+	s3s.fullsyncTimout.Stop()
+	_ = s3s.writer.CloseWithError(cause)
+	s3s.cancelFunc()
+	s3s.waitGroup.Wait()
+	s3s.writer = nil
 }
 
 func (s3s *S3Storage) fullSyncFixedKey() string {

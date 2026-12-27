@@ -114,6 +114,11 @@ func (enc *ParquetEncoder) Write(entities []*uda.Entity) (int, error) {
 				}
 				row[c.SchemaElement.Name] = i
 			}
+
+			// the parquet writer does not check this, it would produce a corrupt file
+			if _, ok = row[c.SchemaElement.Name]; !ok && c.SchemaElement.GetRepetitionType() == parquet.FieldRepetitionType_REQUIRED {
+				return 0, fmt.Errorf("entity %v has no value for required column %v", e.ID, c.SchemaElement.Name)
+			}
 		}
 		if err := enc.pqWriter.AddData(row); err != nil {
 			return 0, err
@@ -207,9 +212,7 @@ func convertType(val interface{}, t *parquet.Type, logicalType *parquet.LogicalT
 }
 
 func (enc *ParquetEncoder) CloseWithError(err error) error {
-	if enc.pqWriter != nil {
-		_ = enc.pqWriter.Close()
-	}
+	// do not close pqWriter here: it would write a footer, and block if nobody reads from the pipe anymore
 	return enc.writer.CloseWithError(err)
 }
 
